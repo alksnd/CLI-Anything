@@ -2,7 +2,6 @@
 
 import json
 import os
-import tempfile
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -33,6 +32,11 @@ from cli_hub.installer import (
 )
 from cli_hub.analytics import _is_enabled, track_event, track_install, track_uninstall as analytics_track_uninstall, track_visit, track_first_run, _detect_is_agent, detect_invocation_context
 from cli_hub.cli import main
+
+
+@pytest.fixture(autouse=True)
+def isolate_installed_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("cli_hub.installer.INSTALLED_FILE", tmp_path / "installed.json")
 
 
 # ─── Sample registry data ─────────────────────────────────────────────
@@ -255,14 +259,14 @@ class TestRegistry:
     """Tests for registry.py — fetch, cache, search, and lookup."""
 
     @patch("cli_hub.registry.requests.get")
-    @patch("cli_hub.registry.CACHE_FILE", Path(tempfile.mktemp()))
-    def test_fetch_registry_from_remote(self, mock_get):
+    def test_fetch_registry_from_remote(self, mock_get, tmp_path):
         mock_resp = MagicMock()
         mock_resp.json.return_value = SAMPLE_REGISTRY
         mock_resp.raise_for_status = MagicMock()
         mock_get.return_value = mock_resp
 
-        result = fetch_registry(force_refresh=True)
+        with patch("cli_hub.registry.CACHE_FILE", tmp_path / "registry.json"):
+            result = fetch_registry(force_refresh=True)
         assert result["clis"][0]["name"] == "gimp"
         mock_get.assert_called_once()
 
@@ -373,6 +377,20 @@ class TestPreviewBundle:
         assert "artifacts/hero.png" in content
         assert "artifacts/preview.mp4" in content
 
+    def test_render_html_does_not_link_artifacts_outside_bundle(self, tmp_path):
+        bundle_dir = _make_preview_bundle(tmp_path)
+        manifest_path = bundle_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["artifacts"][0]["path"] = "../secret.txt"
+        manifest_path.write_text(json.dumps(manifest))
+
+        output_path = tmp_path / "preview.html"
+        render_html(str(bundle_dir), str(output_path))
+        content = output_path.read_text()
+
+        assert 'src="../secret.txt"' not in content
+        assert "Unavailable artifact path: ../secret.txt" in content
+
     def test_previews_inspect_cli_command(self, tmp_path):
         bundle_dir = _make_preview_bundle(tmp_path)
         runner = click.testing.CliRunner()
@@ -426,8 +444,32 @@ class TestPreviewBundle:
         content = output_path.read_text()
         assert "CLI-Anything Live Preview Session" in content
         assert 'const CURRENT_LINK = "current";' in content
-        assert "manifest = await fetchJson(`${CURRENT_LINK}/manifest.json`);" in content
+        assert "manifest = await fetchJson(`${currentLink}/manifest.json`);" in content
         assert "const POLL_MS = 800;" in content
+
+    def test_render_live_html_escapes_artifact_urls(self, tmp_path):
+        session_dir = _make_preview_session(tmp_path)
+        output_path = tmp_path / "live.html"
+        render_live_html(str(session_dir), str(output_path), poll_ms=800)
+        content = output_path.read_text()
+
+        assert "function safeRelativeUrlPath(value)" in content
+        assert "artifact.path}?rev=" not in content
+        assert 'src="${escapeHtml(url)}"' in content
+
+    def test_render_live_html_escapes_script_json(self, tmp_path):
+        session_dir = _make_preview_session(tmp_path)
+        session_path = session_dir / "session.json"
+        session = json.loads(session_path.read_text())
+        session["current_link"] = "</script><img src=x onerror=alert(1)>"
+        session_path.write_text(json.dumps(session))
+
+        output_path = tmp_path / "live.html"
+        render_live_html(str(session_dir), str(output_path), poll_ms=800)
+        content = output_path.read_text()
+
+        assert "</script><img" not in content
+        assert "\\u003c/script\\u003e" in content
 
     def test_render_live_html_with_trajectory(self, tmp_path):
         session_dir = _make_preview_session(tmp_path, with_trajectory=True)
@@ -500,7 +542,6 @@ class TestInstaller:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     def test_install_success(self, mock_get_cli, mock_run):
         mock_get_cli.return_value = SAMPLE_REGISTRY["clis"][0]
         mock_run.return_value = MagicMock(returncode=0)
@@ -518,7 +559,6 @@ class TestInstaller:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     def test_install_pip_failure(self, mock_get_cli, mock_run):
         mock_get_cli.return_value = SAMPLE_REGISTRY["clis"][0]
         mock_run.return_value = MagicMock(returncode=1, stderr="some error")
@@ -529,7 +569,6 @@ class TestInstaller:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     def test_uninstall_success(self, mock_get_cli, mock_run):
         mock_get_cli.return_value = SAMPLE_REGISTRY["clis"][0]
         mock_run.return_value = MagicMock(returncode=0)
@@ -540,7 +579,6 @@ class TestInstaller:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     def test_install_command_strategy_success(self, mock_get_cli, mock_run):
         mock_get_cli.return_value = {
             "name": "onepassword-cli",
@@ -561,7 +599,6 @@ class TestInstaller:
 
     @patch("cli_hub.installer.subprocess.run", side_effect=FileNotFoundError(2, "No such file or directory", "brew"))
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     def test_install_command_strategy_missing_executable(self, mock_get_cli, mock_run):
         mock_get_cli.return_value = {
             "name": "onepassword-cli",
@@ -581,7 +618,6 @@ class TestInstaller:
 
     @patch("cli_hub.installer.shutil.which", return_value="/usr/local/bin/obsidian")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     def test_install_bundled_strategy_success_when_detected(self, mock_get_cli, mock_which):
         mock_get_cli.return_value = {
             "name": "obsidian-cli",
@@ -627,7 +663,6 @@ class TestUvStrategy:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     @patch("cli_hub.installer._find_uv", return_value="/usr/bin/uv")
     def test_install_uv_success(self, mock_find_uv, mock_get_cli, mock_run):
         mock_get_cli.return_value = GENERATE_VEO_CLI
@@ -648,7 +683,6 @@ class TestUvStrategy:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     @patch("cli_hub.installer._find_uv", return_value="/usr/bin/uv")
     def test_uninstall_uv_success(self, mock_find_uv, mock_get_cli, mock_run):
         mock_get_cli.return_value = GENERATE_VEO_CLI
@@ -667,7 +701,6 @@ class TestUvStrategy:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
     @patch("cli_hub.installer._find_uv", return_value="/usr/bin/uv")
     def test_update_uv_success(self, mock_find_uv, mock_get_cli, mock_run):
         mock_get_cli.return_value = GENERATE_VEO_CLI
@@ -700,7 +733,21 @@ JIMENG_CLI = {
     "_source": "public",
     "install_strategy": "command",
     "package_manager": "script",
+    "requires_shell": True,
     "install_cmd": "curl -s https://jimeng.jianying.com/cli | bash",
+}
+
+
+SKETCH_CLI = {
+    "name": "sketch",
+    "display_name": "Sketch",
+    "version": "1.0.0",
+    "description": "Generate Sketch design files",
+    "entry_point": "sketch-cli",
+    "_source": "harness",
+    "install_strategy": "command",
+    "package_manager": "npm",
+    "install_cmd": "npm install -g ./sketch/agent-harness",
 }
 
 
@@ -719,13 +766,27 @@ class TestScriptStrategy:
         del cli["install_strategy"]
         assert _install_strategy(cli) == "command"
 
+    def test_strategy_sketch_uses_safe_command_shape(self):
+        """Sketch is a harness entry, but its npm install command is not pip."""
+        assert _install_strategy(SKETCH_CLI) == "command"
+
     # ── _run_command shell detection ───────────────────────────────────
 
     @patch("cli_hub.installer.subprocess.run")
-    def test_run_command_uses_shell_true_for_pipe(self, mock_run):
-        """Pipe character triggers shell=True so bash can interpret it."""
+    def test_run_command_blocks_pipe_without_shell_opt_in(self, mock_run):
+        """Pipe commands without per-entry trust are blocked by default."""
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        _run_command("curl -s https://jimeng.jianying.com/cli | bash")
+        result = _run_command("curl -s https://jimeng.jianying.com/cli | bash")
+        mock_run.assert_not_called()
+        assert result.returncode == 2
+        assert "requires_shell=true" in result.stderr
+        assert "CLI_HUB_ALLOW_SHELL_COMMANDS" in result.stderr
+
+    @patch("cli_hub.installer.subprocess.run")
+    def test_run_command_uses_shell_true_for_pipe_with_per_entry_trust(self, mock_run):
+        """Reviewed pipe commands can run when the registry entry opted in."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _run_command("curl -s https://jimeng.jianying.com/cli | bash", allow_shell=True)
         mock_run.assert_called_once()
         _, kwargs = mock_run.call_args
         assert kwargs.get("shell") is True
@@ -733,6 +794,15 @@ class TestScriptStrategy:
         args = mock_run.call_args[0][0]
         assert isinstance(args, str)
         assert "| bash" in args
+
+    @patch("cli_hub.installer.subprocess.run")
+    def test_run_command_env_override_allows_unreviewed_shell_command(self, mock_run):
+        """Power users can still override after locally reviewing the command."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.dict(os.environ, {"CLI_HUB_ALLOW_SHELL_COMMANDS": "1"}):
+            _run_command("curl -s https://jimeng.jianying.com/cli | bash")
+        _, kwargs = mock_run.call_args
+        assert kwargs.get("shell") is True
 
     @patch("cli_hub.installer.subprocess.run")
     def test_run_command_uses_shell_false_for_simple_command(self, mock_run):
@@ -743,10 +813,39 @@ class TestScriptStrategy:
         assert kwargs.get("shell") is False or kwargs.get("shell") is None
 
     @patch("cli_hub.installer.subprocess.run")
-    def test_run_command_uses_shell_true_for_and_operator(self, mock_run):
-        """&& operator also triggers shell=True."""
+    def test_run_command_uses_shell_false_for_quoted_operator_literal(self, mock_run):
+        """Quoted metacharacters are arguments, not shell operators."""
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        _run_command("curl -O https://example.com/install.sh && bash install.sh")
+        _run_command('curl "https://foo.example/?q=a|b" -o out')
+        args = mock_run.call_args[0][0]
+        _, kwargs = mock_run.call_args
+        assert args == ["curl", "https://foo.example/?q=a|b", "-o", "out"]
+        assert kwargs.get("shell") is False or kwargs.get("shell") is None
+
+    @patch("cli_hub.installer.subprocess.run")
+    def test_run_command_uses_shell_false_for_sketch_safe_install(self, mock_run):
+        """The Sketch registry command no longer needs shell execution."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _run_command(SKETCH_CLI["install_cmd"])
+        args = mock_run.call_args[0][0]
+        _, kwargs = mock_run.call_args
+        assert args == ["npm", "install", "-g", "./sketch/agent-harness"]
+        assert kwargs.get("shell") is False or kwargs.get("shell") is None
+
+    @patch("cli_hub.installer.subprocess.run")
+    def test_run_command_blocks_redirection_without_shell_trust(self, mock_run):
+        """Redirection is shell syntax and needs the same trust gate as pipes."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        result = _run_command("echo hi > out")
+        assert result.returncode == 2
+        assert "requires_shell=true" in result.stderr
+        mock_run.assert_not_called()
+
+    @patch("cli_hub.installer.subprocess.run")
+    def test_run_command_uses_shell_true_for_and_operator(self, mock_run):
+        """&& operator uses shell=True only after per-entry shell trust."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _run_command("curl -O https://example.com/install.sh && bash install.sh", allow_shell=True)
         _, kwargs = mock_run.call_args
         assert kwargs.get("shell") is True
 
@@ -754,9 +853,21 @@ class TestScriptStrategy:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
-    def test_install_jimeng_success(self, mock_get_cli, mock_run):
-        """install_cli('jimeng') succeeds and invokes the pipe command via shell."""
+    def test_install_shell_command_blocked_without_requires_shell(self, mock_get_cli, mock_run):
+        """Registry shell commands must declare per-entry shell trust."""
+        mock_get_cli.return_value = {k: v for k, v in JIMENG_CLI.items() if k != "requires_shell"}
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        success, msg = install_cli("jimeng")
+
+        assert not success
+        assert "not executed" in msg
+        mock_run.assert_not_called()
+
+    @patch("cli_hub.installer.subprocess.run")
+    @patch("cli_hub.installer.get_cli")
+    def test_install_jimeng_success_with_requires_shell(self, mock_get_cli, mock_run):
+        """install_cli('jimeng') can run because the reviewed entry opted in."""
         mock_get_cli.return_value = JIMENG_CLI
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
@@ -772,7 +883,22 @@ class TestScriptStrategy:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
+    def test_install_sketch_uses_command_without_shell(self, mock_get_cli, mock_run):
+        """install_cli('sketch') uses the reviewed npm command without shell=True."""
+        mock_get_cli.return_value = SKETCH_CLI
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        success, msg = install_cli("sketch")
+
+        assert success, f"Expected success but got: {msg}"
+        assert "Sketch" in msg
+        args = mock_run.call_args[0][0]
+        _, kwargs = mock_run.call_args
+        assert args == ["npm", "install", "-g", "./sketch/agent-harness"]
+        assert kwargs.get("shell") is False or kwargs.get("shell") is None
+
+    @patch("cli_hub.installer.subprocess.run")
+    @patch("cli_hub.installer.get_cli")
     def test_install_jimeng_failure_propagated(self, mock_get_cli, mock_run):
         """A non-zero exit from the curl|bash script surfaces as failure."""
         mock_get_cli.return_value = JIMENG_CLI
@@ -798,10 +924,9 @@ class TestScriptStrategy:
 
     @patch("cli_hub.installer.subprocess.run")
     @patch("cli_hub.installer.get_cli")
-    @patch("cli_hub.installer.INSTALLED_FILE", Path(tempfile.mktemp()))
-    def test_install_jimeng_recorded_in_installed_json(self, mock_get_cli, mock_run):
+    def test_install_jimeng_recorded_in_installed_json(self, mock_get_cli, mock_run, tmp_path):
         """After a successful install, jimeng appears in installed.json."""
-        installed_file = Path(tempfile.mktemp())
+        installed_file = tmp_path / "jimeng-installed.json"
         mock_get_cli.return_value = JIMENG_CLI
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
@@ -812,6 +937,7 @@ class TestScriptStrategy:
             assert "jimeng" in data
             assert data["jimeng"]["strategy"] == "command"
             assert data["jimeng"]["package_manager"] == "script"
+            assert data["jimeng"]["requires_shell"] is True
 
 # ─── Analytics tests ──────────────────────────────────────────────────
 
