@@ -48,7 +48,7 @@ CLI-Anything: Bridging the Gap Between AI Agents and the World's Software</stron
 
 ## 📰 News
 
-> Thanks to all invaluable efforts from the community! More updates continuously on the way everyday..
+> Thanks to all invaluable efforts from the community! More updates are continuously on the way every day.
 
 - **2026-05-30** 🧭 **Hermes skill** proposed (#320), adding a CLI-Anything orchestration skill with installer scripts and HARNESS fallback guidance. 🗺️ **ArcGIS Pro** was proposed for the public registry (#318) as a Windows/ArcPy CLI for cartography, geoprocessing, feature editing, and live-Pro MCP workflows.
 
